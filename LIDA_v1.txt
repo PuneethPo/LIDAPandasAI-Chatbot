@@ -1,0 +1,267 @@
+# 🧠 LIDA + PandasAI Streamlit App with Column-Specific Custom Chart Support
+
+import streamlit as st
+from openai import AzureOpenAI
+from lida import Manager, TextGenerationConfig, llm
+import tempfile
+import os
+import matplotlib.pyplot as plt
+from PIL import Image, ImageOps
+from io import BytesIO
+import base64
+import pandas as pd
+from lida.datamodel import Goal  # ✅ Ensure this import exists
+from pandasai import SmartDataframe
+from pandasai.llm.base import LLM
+from langchain_openai import AzureChatOpenAI
+
+# --- Azure OpenAI Setup ---
+API_KEY = "72e3563c783541a09694ba2a016109bd"
+ENDPOINT = "https://cal-azureopenai-gpt4.openai.azure.com/"
+API_VERSION = "2024-02-01"
+DEPLOYMENT_NAME = "gpt-4o"
+
+# --- PandasAI Custom LLM ---
+class CustomAzureOpenAI(LLM):
+    def __init__(self):
+        self.client = AzureChatOpenAI(
+            azure_deployment="gpt-4o",
+            openai_api_version="2024-02-01",
+            openai_api_key=API_KEY,
+            azure_endpoint=ENDPOINT,
+            temperature=0.2
+        )
+
+    def call(self, instruction: str, pandas_df=None, **kwargs) -> str:
+        improved_instruction = (
+            f"You are a professional data analyst working inside a Python environment. "
+            f"Write the full executable Pandas Python code to answer the following data question, using the dataframe 'df'. "
+            f"ONLY return valid Python code inside triple backticks. "
+            f"Do not return any explanations or text, just the code.\n\n{instruction}"
+        )
+        response = self.client.invoke(improved_instruction)
+        return response.content
+
+    @property
+    def type(self) -> str:
+        return "custom-azure-openai"
+
+# --- LIDA Setup ---
+def initialize_lida():
+    text_gen = llm(
+        provider="openai",
+        api_type="azure",
+        azure_endpoint=ENDPOINT,
+        api_key=API_KEY,
+        api_version=API_VERSION
+    )
+    return Manager(text_gen=text_gen)
+
+def generate_goals(lida, dataset_path, n, persona=None):
+    try:
+        textgen_config = TextGenerationConfig(n=1, temperature=0.5, model=DEPLOYMENT_NAME, use_cache=True)
+        summary = lida.summarize(dataset_path, summary_method="default", textgen_config=textgen_config)
+
+        if persona:
+            goals = lida.goals(summary, n=int(n), persona=persona, textgen_config=textgen_config)
+        else:
+            goals = lida.goals(summary, n=int(n), textgen_config=textgen_config)
+
+        return summary, goals, None
+    except Exception as e:
+        return None, None, f"Error: {str(e)}"
+
+def generate_visualization(lida, summary, goal):
+    try:
+        textgen_config = TextGenerationConfig(n=1, temperature=0.2, use_cache=True)
+        charts = lida.visualize(summary=summary, goal=goal, textgen_config=textgen_config)
+
+        if not charts:
+            return "No chart was generated.", None
+
+        chart = charts[0]
+        if hasattr(chart, "raster") and chart.raster:
+            image_data = base64.b64decode(chart.raster)
+            image = Image.open(BytesIO(image_data))
+
+            padded_image = ImageOps.expand(image, border=20, fill='white')
+            base_width = 1000
+            w_percent = (base_width / float(padded_image.size[0]))
+            h_size = int((float(padded_image.size[1]) * float(w_percent)))
+            resized_image = padded_image.resize((base_width, h_size), Image.LANCZOS)
+
+            return None, resized_image
+        else:
+            return "Chart generated, but no raster/image output available.", None
+
+    except Exception as e:
+        return f"Error generating visualization: {str(e)}", None
+
+@st.cache_data
+def load_csv(uploaded_file):
+    return pd.read_csv(uploaded_file)
+
+# --- Streamlit UI ---
+st.set_page_config(page_title="LIDA + PandasAI Bot", layout="wide")
+st.title("📊 LIDA Visualizer + 📈 PandasAI Math Bot + 📊 Custom Visualizer")
+
+uploaded_file = st.file_uploader("Upload a CSV file", type=["csv"])
+
+if uploaded_file is not None:
+    if "df" not in st.session_state or st.session_state.get("uploaded_filename") != uploaded_file.name:
+        df = load_csv(uploaded_file)
+        st.session_state.df = df
+        st.session_state.uploaded_filename = uploaded_file.name
+
+        if "lida" not in st.session_state:
+            st.session_state.lida = initialize_lida()
+
+        pandasai_llm = CustomAzureOpenAI()
+        st.session_state.pandasai_llm = pandasai_llm
+        st.session_state.smart_df = SmartDataframe(df, config={"llm": pandasai_llm})
+
+    st.success("✅ File uploaded and loaded successfully!")
+
+#else:
+#    st.warning("📂 Please upload a CSV file to get started.")
+
+# --- Tabs ---
+if uploaded_file is not None:
+    tab1, tab2, tab3 = st.tabs(["📈 LIDA Visualizations", "🧮 PandasAI Math Bot", "\U0001F4C9 Custom Chart Builder"])
+
+    with tab1:
+        num_goals = st.number_input("How many goals would you like to generate?", min_value=1, max_value=10, value=3)
+        persona_input = st.text_area("Optional: Add a persona prompt to guide goal generation", "")
+
+        if st.button("Generate Summary & Goals"):
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp_file:
+                tmp_file.write(uploaded_file.getbuffer())
+                temp_path = tmp_file.name
+
+            summary, goals, error = generate_goals(st.session_state.lida, temp_path, num_goals, persona=persona_input.strip() or None)
+
+            if error:
+                st.error(error)
+            elif summary:
+                st.session_state.summary = summary
+                st.session_state.goals = goals
+                st.session_state.goal_texts = [g.text if hasattr(g, "text") else str(g) for g in goals]
+
+        if "summary" in st.session_state and st.session_state.summary:
+            st.subheader("Summary")
+            st.write(st.session_state.summary.text if hasattr(st.session_state.summary, "text") else str(st.session_state.summary))
+
+        if "goal_texts" in st.session_state and st.session_state.goal_texts:
+            st.subheader("Generated Goals")
+            for idx, text in enumerate(st.session_state.goal_texts):
+                st.markdown(f"**Goal {idx + 1}:** {text}")
+
+        if "goal_texts" in st.session_state:
+            selected_goal_text = st.selectbox("Choose a goal to visualize:", st.session_state.goal_texts)
+
+            if st.button("Visualize Selected Goal"):
+                selected_goal = next((g for g in st.session_state.goals if (g.text if hasattr(g, "text") else str(g)) == selected_goal_text), None)
+
+                if selected_goal:
+                    error, image = generate_visualization(st.session_state.lida, st.session_state.summary, selected_goal)
+                    if error:
+                        st.error(error)
+                    elif image:
+                        st.image(image, caption="Chart Visualization", use_container_width=True)
+                    else:
+                        st.warning("Chart generated but no visual output available.")
+                else:
+                    st.error("Selected goal not found in the generated list.")
+
+        st.divider()
+
+        # 🎯 Custom Column-Based Chart Section
+        st.subheader("🎯 Build Custom Chart from Columns")
+
+        column1 = st.selectbox("Select X-axis Column", options=st.session_state.df.columns)
+        column2 = st.selectbox("Select Y-axis Column", options=st.session_state.df.columns)
+
+        custom_goal_text = st.text_area(
+            "Optional: Describe anything extra you want about the chart",
+            placeholder="e.g., Show top 5 values, use bar chart"
+        )
+
+        if st.button("Generate Column-Based Chart"):
+            if "summary" in st.session_state and st.session_state.summary:
+                base_prompt = (
+                    f"Create a visualization using ONLY the columns '{column1}' and '{column2}'. "
+                    f"Plot '{column2}' with respect to '{column1}'. "
+                    f"{custom_goal_text if custom_goal_text else ''}"
+                )
+
+                custom_goal = Goal(
+                    question=base_prompt,
+                    visualization="",
+                    rationale=""
+                )
+
+                error, image = generate_visualization(st.session_state.lida, st.session_state.summary, custom_goal)
+
+                if error:
+                    st.error(error)
+                elif image:
+                    st.image(image, caption=f"Custom Chart: {column1} vs {column2}", use_container_width=True)
+                else:
+                    st.warning("Chart generated but no visual output available.")
+            else:
+                st.warning("Please generate summary and goals first.")
+
+    with tab2:
+        st.subheader("🧠 Ask Math Questions on your Data")
+
+        user_query = st.text_area("Ask a math question about your data:", placeholder="E.g., Sum Current Revenue where Type of Work is Consulting")
+
+        if st.button("Ask PandasAI"):
+            if user_query.strip() != "":
+                with st.spinner("Thinking..."):
+                    try:
+                        answer = st.session_state.smart_df.chat(user_query)
+                        st.success("Answer:")
+                        st.write(answer)
+                    except Exception as e:
+                        st.error(f"Error: {e}")
+            else:
+                st.warning("Please enter a question!")
+
+    with tab3:
+        st.subheader("\U0001F4CA Build a Custom Chart with PandasAI")
+
+        df = st.session_state.df
+        llm = st.session_state.pandasai_llm
+
+        x_axis = st.selectbox("X-Axis Column", df.columns, key="x_axis_custom")
+        y_axis = st.selectbox("Y-Axis Column", df.columns, key="y_axis_custom")
+        chart_type = st.selectbox("Chart Type", ["bar", "line", "scatter", "box", "hist"], index=0)
+
+        if st.button("Generate Custom Chart"):
+            query = f"Plot a {chart_type} chart with '{x_axis}' on the x-axis and '{y_axis}' on the y-axis using the dataframe 'df'."
+            try:
+                
+                code_response = llm.call(query, pandas_df=df)
+
+                # Clean code block (whether wrapped in triple backticks or not)
+                if "```" in code_response:
+                    code_cleaned = code_response.split("```")[1].replace("python", "").strip()
+                else:
+                    code_cleaned = code_response.strip()
+
+                st.code(code_cleaned, language="python")
+
+                # Execute the code in a safe local environment
+                exec_locals = {"df": df, "plt": plt}
+                exec(code_cleaned, {}, exec_locals)
+
+                # Render the plot if it's created
+                st.pyplot(plt.gcf())
+                plt.clf()
+
+            except Exception as e:
+                st.error(f"Error generating or running chart code: {e}")
+
+else:
+    st.warning("\U0001F4C2 Please upload a CSV file to get started.")
